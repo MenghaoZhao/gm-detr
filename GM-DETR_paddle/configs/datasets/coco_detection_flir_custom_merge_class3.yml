@@ -1,0 +1,22 @@
+metric: COCO
+num_classes: 3
+
+TrainDataset:
+  name: COCODataSet
+  image_dir: train/thermal
+  anno_path: annotations/train_new.json
+  dataset_dir: /home/lizirui/project/flir_align_format1
+  data_fields: ['image', 'gt_bbox', 'gt_class', 'is_crowd']
+
+EvalDataset:
+  name: COCODataSet
+  image_dir: val/thermal
+  anno_path: annotations/val_new.json
+  dataset_dir: /home/lizirui/project/flir_align_format1
+  allow_empty: true
+
+TestDataset:
+  name: ImageFolder
+  image_dir: val/thermal
+  anno_path: annotations/val_new.json
+  dataset_dir: /home/lizirui/project/flir_align_format1

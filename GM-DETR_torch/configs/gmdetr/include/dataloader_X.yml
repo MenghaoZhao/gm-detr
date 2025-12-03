@@ -1,0 +1,35 @@
+# num_classes: 91
+# remap_mscoco_category: True
+
+train_dataloader: 
+  dataset: 
+    return_masks: False
+    transforms:
+      ops:
+        - {type: RandomHorizontalFlip, p: 0.5}
+        - {type: Resize, size: [640, 640]}
+        - {type: ToImageTensor}
+        - {type: ConvertDtype}
+        - {type: SanitizeBoundingBoxX, min_size: 1}
+        - {type: Normalize, mean: [0., 0., 0.], std: [1., 1., 1.]}
+        - {type: ConvertBox, out_fmt: 'cxcywh', normalize: True}
+  shuffle: True
+  batch_size: 16
+  num_workers: 4
+  collate_fn: default_collate_fn_X
+
+
+val_dataloader:
+  dataset: 
+    transforms:
+      ops: 
+        - {type: Resize, size: [640, 640]}
+        - {type: ToImageTensor}
+        - {type: ConvertDtype}
+        - {type: SanitizeBoundingBoxX, min_size: 1}
+        - {type: Normalize, mean: [0., 0., 0.], std: [1., 1., 1.]}
+        - {type: ConvertBox, out_fmt: 'cxcywh', normalize: True}
+  shuffle: False
+  batch_size: 4
+  num_workers: 4
+  collate_fn: default_collate_fn_X
