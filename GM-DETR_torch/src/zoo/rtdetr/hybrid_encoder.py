@@ -453,7 +453,7 @@ class EfficientFusionEncoder(nn.Module):
 
                 memory_0 = self.encoder[i](src_flatten_0, pos_embed=pos_embed)
                 proj_feats_0[enc_ind] = memory_0.permute(0, 2, 1).reshape(-1, self.hidden_dim, h, w).contiguous()
-                memory_1 = self.encoder[i](src_flatten_1, pos_embed=pos_embed)
+                memory_1 = self.encoder_1[i](src_flatten_1, pos_embed=pos_embed)
                 proj_feats_1[enc_ind] = memory_1.permute(0, 2, 1).reshape(-1, self.hidden_dim, h, w).contiguous()
                 # print([x.is_contiguous() for x in proj_feats ])
 

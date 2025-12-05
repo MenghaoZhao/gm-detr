@@ -27,6 +27,7 @@ class YAMLConfig(BaseConfig):
         self.epoches = cfg.get('epoches', -1)
         self.resume = cfg.get('resume', '')
         self.tuning = cfg.get('tuning', '')
+        self.eval_interval = cfg.get('eval_interval', 1)
         self.sync_bn = cfg.get('sync_bn', False)
         self.output_dir = cfg.get('output_dir', None)
         
