@@ -33,6 +33,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     
     ema = kwargs.get('ema', None)
     scaler = kwargs.get('scaler', None)
+    lr_scheduler = kwargs.get('lr_scheduler', None)
 
     for samples, targets in metric_logger.log_every(data_loader, print_freq, header):
         samples = samples.to(device)
@@ -73,6 +74,9 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
         if ema is not None:
             ema.update(model)
 
+        if lr_scheduler is not None and hasattr(lr_scheduler, 'step_update'):
+            lr_scheduler.step_update()
+
         loss_dict_reduced = reduce_dict(loss_dict)
         loss_value = sum(loss_dict_reduced.values())
 
@@ -82,7 +86,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             sys.exit(1)
 
         metric_logger.update(loss=loss_value, **loss_dict_reduced)
-        metric_logger.update(lr=optimizer.param_groups[0]["lr"])
+        metric_logger.update(lr=optimizer.param_groups[-1]["lr"])
 
     # gather the stats from all processes
     metric_logger.synchronize_between_processes()
@@ -103,6 +107,7 @@ def train_one_epoch_X(model: torch.nn.Module, criterion: torch.nn.Module,
 
     ema = kwargs.get('ema', None)
     scaler = kwargs.get('scaler', None)
+    lr_scheduler = kwargs.get('lr_scheduler', None)
 
     for samples, samples1, targets in metric_logger.log_every(data_loader, print_freq, header):
         samples = samples.to(device)
@@ -163,6 +168,9 @@ def train_one_epoch_X(model: torch.nn.Module, criterion: torch.nn.Module,
         if ema is not None:
             ema.update(model)
 
+        if lr_scheduler is not None and hasattr(lr_scheduler, 'step_update'):
+            lr_scheduler.step_update()
+
         loss_dict_reduced = reduce_dict(loss_dict)
         loss_value = sum(loss_dict_reduced.values())
 
@@ -172,7 +180,7 @@ def train_one_epoch_X(model: torch.nn.Module, criterion: torch.nn.Module,
             sys.exit(1)
 
         metric_logger.update(loss=loss_value, **loss_dict_reduced)
-        metric_logger.update(lr=optimizer.param_groups[0]["lr"])
+        metric_logger.update(lr=optimizer.param_groups[-1]["lr"])
 
     # gather the stats from all processes
     metric_logger.synchronize_between_processes()

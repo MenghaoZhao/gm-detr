@@ -4,6 +4,8 @@
 
 import torch 
 import torch.nn as nn 
+import math
+import random
 
 import torchvision
 torchvision.disable_beta_transforms_warning()
@@ -41,6 +43,10 @@ ConvertDtype = register(T.ConvertDtype)
 SanitizeBoundingBox = register(T.SanitizeBoundingBox)
 RandomCrop = register(T.RandomCrop)
 Normalize = register(T.Normalize)
+import numpy as np
+import random
+from PIL import Image
+
 
 
 @register
@@ -130,6 +136,17 @@ class Compose(T.Compose):
  
         super().__init__(transforms=transforms)
 
+    def forward(self, *inputs: Any) -> Any:
+        # torchvision Compose wraps inputs into a tuple; we need to unpack so
+        # custom transforms that expect img0, img1, target work unchanged.
+        current = inputs if len(inputs) != 1 else inputs[0]
+        for transform in self.transforms:
+            if isinstance(current, tuple):
+                current = transform(*current)
+            else:
+                current = transform(current)
+        return current
+
 
 @register
 class EmptyTransform(T.Transform):
@@ -215,3 +232,219 @@ class ConvertBox(T.Transform):
 
         return inpt
 
+
+@register
+class RandomDistortX(T.Transform):
+    def __init__(self,
+                 prob: float = 0.8,
+                 brightness: Tuple[float, float, float] = (0.5, 1.5, 0.5),
+                 contrast: Tuple[float, float, float] = (0.5, 1.5, 0.5),
+                 saturation: Tuple[float, float, float] = (0.5, 1.5, 0.5),
+                 hue: Tuple[float, float, float] = (-18.0, 18.0, 0.5),
+                 count: int = 4):
+        super().__init__()
+        self.prob = prob
+        self.brightness = brightness
+        self.contrast = contrast
+        self.saturation = saturation
+        self.hue = hue
+        self.count = count
+
+    def _apply_hue(self, img: np.ndarray) -> np.ndarray:
+        low, high, prob = self.hue
+        if random.random() < prob:
+            return img
+        delta = np.random.uniform(low, high)
+        u = np.cos(delta * np.pi / 180)
+        w = np.sin(delta * np.pi / 180)
+        bt = np.array([[1, 0, 0], [0, u, -w], [0, w, u]], dtype=np.float32)
+        tyiq = np.array([[0.299, 0.587, 0.114], [0.596, -0.274, -0.321],
+                         [0.211, -0.523, 0.311]], dtype=np.float32)
+        ityiq = np.array([[1.0, 0.956, 0.621], [1.0, -0.272, -0.647],
+                          [1.0, -1.107, 1.705]], dtype=np.float32)
+        t = (ityiq @ bt @ tyiq).T
+        return np.clip(img @ t, 0, 255)
+
+    def _apply_saturation(self, img: np.ndarray) -> np.ndarray:
+        low, high, prob = self.saturation
+        if random.random() < prob:
+            return img
+        delta = np.random.uniform(low, high)
+        gray = (img * np.array([[[0.299, 0.587, 0.114]]], dtype=np.float32)).sum(axis=2, keepdims=True)
+        return np.clip(img * delta + gray * (1 - delta), 0, 255)
+
+    def _apply_contrast(self, img: np.ndarray) -> np.ndarray:
+        low, high, prob = self.contrast
+        if random.random() < prob:
+            return img
+        delta = np.random.uniform(low, high)
+        return np.clip(img * delta, 0, 255)
+
+    def _apply_brightness(self, img: np.ndarray) -> np.ndarray:
+        low, high, prob = self.brightness
+        if random.random() < prob:
+            return img
+        delta = np.random.uniform(low, high)
+        return np.clip(img + delta * 255, 0, 255)
+
+    def _process(self, img: Image.Image, order: List[Callable[[np.ndarray], np.ndarray]]) -> Image.Image:
+        arr = np.asarray(img).astype(np.float32)
+        for func in order:
+            arr = func(arr)
+        arr = np.clip(arr, 0, 255).astype(np.uint8)
+        return Image.fromarray(arr)
+
+    def forward(self, img0, img1, target):
+        if random.random() > self.prob:
+            return img0, img1, target
+        funcs = [self._apply_brightness, self._apply_contrast, self._apply_saturation, self._apply_hue]
+        random.shuffle(funcs)
+        funcs = funcs[:self.count]
+        return self._process(img0, funcs), self._process(img1, funcs), target
+
+
+@register
+class RandomExpandX(T.Transform):
+    def __init__(self, max_ratio: float = 2.0, fill_value: Sequence[float] = (123.675, 116.28, 103.53), prob: float = 0.5):
+        super().__init__()
+        self.max_ratio = max_ratio
+        self.fill_value = tuple(int(v) for v in fill_value)
+        self.prob = prob
+
+    def forward(self, img0, img1, target):
+        if self.max_ratio <= 1.0 or random.random() > self.prob:
+            return img0, img1, target
+        w, h = img0.size
+        ratio = random.uniform(1.0, self.max_ratio)
+        new_w = int(w * ratio)
+        new_h = int(h * ratio)
+        if new_w == w and new_h == h:
+            return img0, img1, target
+        offset_x = random.randint(0, new_w - w)
+        offset_y = random.randint(0, new_h - h)
+        canvas0 = Image.new("RGB", (new_w, new_h), self.fill_value)
+        canvas1 = Image.new("RGB", (new_w, new_h), self.fill_value)
+        canvas0.paste(img0, (offset_x, offset_y))
+        canvas1.paste(img1, (offset_x, offset_y))
+        boxes = target.get("boxes", None)
+        if boxes is not None and boxes.numel() > 0:
+            boxes = torch.as_tensor(boxes, dtype=torch.float32)
+            boxes[:, 0::2] += offset_x
+            boxes[:, 1::2] += offset_y
+            target['boxes'] = datapoints.BoundingBox(
+                boxes,
+                format=datapoints.BoundingBoxFormat.XYXY,
+                spatial_size=(new_h, new_w))
+            if 'area' in target:
+                wh = (boxes[:, 2:] - boxes[:, :2]).clamp(min=0)
+                target['area'] = wh[:, 0] * wh[:, 1]
+        return canvas0, canvas1, target
+
+
+@register
+class RandomCropX(T.Transform):
+    def __init__(self,
+                 thresholds: Sequence[float] = (0.0, 0.1, 0.3, 0.5, 0.7, 0.9),
+                 scaling: Tuple[float, float] = (0.3, 1.0),
+                 aspect_ratio: Tuple[float, float] = (0.5, 2.0),
+                 num_attempts: int = 50,
+                 prob: float = 0.8):
+        super().__init__()
+        self.thresholds = list(thresholds)
+        self.scaling = scaling
+        self.aspect_ratio = aspect_ratio
+        self.num_attempts = num_attempts
+        self.prob = prob
+
+    def forward(self, img0, img1, target):
+        if random.random() > self.prob:
+            return img0, img1, target
+        w, h = img0.size
+        boxes = target.get("boxes", None)
+        if boxes is None or boxes.numel() == 0:
+            return img0, img1, target
+        boxes_np = torch.as_tensor(boxes).numpy()
+        thresholds = self.thresholds + ['no_crop']
+        random.shuffle(thresholds)
+        for thresh in thresholds:
+            if thresh == 'no_crop':
+                break
+            for _ in range(self.num_attempts):
+                scale = random.uniform(*self.scaling)
+                aspect = random.uniform(*self.aspect_ratio)
+                crop_h = int(h * scale / math.sqrt(aspect))
+                crop_w = int(w * scale * math.sqrt(aspect))
+                crop_h = min(max(crop_h, 1), h - 1)
+                crop_w = min(max(crop_w, 1), w - 1)
+                if crop_w <= 0 or crop_h <= 0:
+                    continue
+                x = random.randint(0, w - crop_w)
+                y = random.randint(0, h - crop_h)
+                crop_box = np.array([x, y, x + crop_w, y + crop_h], dtype=np.float32)
+                iou = self._iou_matrix(boxes_np, crop_box[None, :])
+                if iou.size == 0 or iou.max() < thresh:
+                    continue
+                centers = (boxes_np[:, :2] + boxes_np[:, 2:]) / 2
+                mask = (centers[:, 0] >= crop_box[0]) & (centers[:, 0] <= crop_box[2]) & \
+                       (centers[:, 1] >= crop_box[1]) & (centers[:, 1] <= crop_box[3])
+                if not mask.any():
+                    continue
+                new_boxes = boxes_np.copy()
+                new_boxes[:, :2] = np.maximum(new_boxes[:, :2], crop_box[:2])
+                new_boxes[:, 2:] = np.minimum(new_boxes[:, 2:], crop_box[2:])
+                new_boxes[:, :2] -= crop_box[:2]
+                new_boxes[:, 2:] -= crop_box[:2]
+                new_boxes = new_boxes[mask]
+                labels = target['labels'][mask]
+                img0 = img0.crop((x, y, x + crop_w, y + crop_h))
+                img1 = img1.crop((x, y, x + crop_w, y + crop_h))
+                new_boxes_t = torch.from_numpy(new_boxes).to(torch.float32)
+                target['boxes'] = datapoints.BoundingBox(
+                    new_boxes_t,
+                    format=datapoints.BoundingBoxFormat.XYXY,
+                    spatial_size=(crop_h, crop_w))
+                target['labels'] = labels
+                if 'area' in target:
+                    wh = (new_boxes_t[:, 2:] - new_boxes_t[:, :2]).clamp(min=0)
+                    target['area'] = wh[:, 0] * wh[:, 1]
+                return img0, img1, target
+        return img0, img1, target
+
+    @staticmethod
+    def _iou_matrix(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+        tl = np.maximum(a[:, None, :2], b[:, :2])
+        br = np.minimum(a[:, None, 2:], b[:, 2:])
+        inter = np.prod(np.clip(br - tl, a_min=0, a_max=None), axis=2)
+        area_a = np.prod(a[:, 2:] - a[:, :2], axis=1)
+        area_b = np.prod(b[:, 2:] - b[:, :2], axis=1)
+        return inter / (area_a[:, None] + area_b - inter + 1e-10)
+
+
+@register
+class RandomResizeX(T.Transform):
+    def __init__(self, target_size: Sequence[int]):
+        super().__init__()
+        self.target_size = list(target_size)
+
+    def forward(self, img0, img1, target):
+        size = random.choice(self.target_size)
+        w, h = img0.size
+        if w == size and h == size:
+            return img0, img1, target
+        img0 = img0.resize((size, size), Image.BILINEAR)
+        img1 = img1.resize((size, size), Image.BILINEAR)
+        boxes = target.get('boxes', None)
+        if boxes is not None and boxes.numel() > 0:
+            boxes = torch.as_tensor(boxes, dtype=torch.float32).clone()
+            scale_x = size / w
+            scale_y = size / h
+            boxes[:, 0::2] *= scale_x
+            boxes[:, 1::2] *= scale_y
+            target['boxes'] = datapoints.BoundingBox(
+                boxes,
+                format=datapoints.BoundingBoxFormat.XYXY,
+                spatial_size=(size, size))
+            if 'area' in target:
+                wh = (boxes[:, 2:] - boxes[:, :2]).clamp(min=0)
+                target['area'] = wh[:, 0] * wh[:, 1]
+        return img0, img1, target

@@ -5,6 +5,9 @@ COCO dataset which returns image_id for evaluation.
 Mostly copy-paste from https://github.com/pytorch/vision/blob/13b35ff/references/detection/coco_utils.py
 """
 
+import os
+import os.path
+
 import torch
 import torch.utils.data
 
@@ -14,8 +17,6 @@ torchvision.disable_beta_transforms_warning()
 from torchvision import datapoints
 from torchvision.transforms import ToPILImage
 from PIL import Image
-
-import os.path
 
 from typing import Any, Callable, List, Optional, Tuple
 
@@ -77,7 +78,7 @@ class CocoXDetection(torchvision.datasets.VisionDataset):
     __inject__ = ['transforms']
     __share__ = ['remap_mscoco_category']
 
-    def __init__(self, img_folder, ann_file, transforms, return_masks, remap_mscoco_category=False):
+    def __init__(self, img_folder, ann_file, transforms, return_masks, remap_mscoco_category=False, img_folder_rgb=None):
         super().__init__(img_folder, transforms)
         from pycocotools.coco import COCO
         self.coco = COCO(ann_file)
@@ -90,18 +91,38 @@ class CocoXDetection(torchvision.datasets.VisionDataset):
         self.ann_file = ann_file
         self.return_masks = return_masks
         self.remap_mscoco_category = remap_mscoco_category
+        self.img_folder_rgb = img_folder_rgb if img_folder_rgb is not None else self.root
     
     def _load_image(self, id: int) -> Image.Image:
         path = self.coco.loadImgs(id)[0]["file_name"]
         return Image.open(os.path.join(self.root, path)).convert("RGB")
+
+    def _resolve_image(self, root: str, relative_path: str, extra_candidates: Optional[List[str]] = None) -> Image.Image:
+        candidates = [relative_path]
+        base, ext = os.path.splitext(relative_path)
+        if ext.lower() == '.jpeg':
+            candidates.append(base + '.jpg')
+        elif ext.lower() == '.jpg':
+            candidates.append(base + '.jpeg')
+        if extra_candidates:
+            candidates.extend(extra_candidates)
+
+        searched = []
+        for candidate in candidates:
+            full_path = os.path.join(root, candidate)
+            if os.path.exists(full_path):
+                return Image.open(full_path).convert("RGB")
+            searched.append(full_path)
+
+        raise FileNotFoundError(f"Image not found for {relative_path}. Tried: {searched}")
     
     def _load_image_X(self, id: int) -> Image.Image:
         path_0 = self.coco.loadImgs(id)[0]["file_name"]
         path_1 = path_0.replace('data_ir', 'data_rgb')
-        path_1 = path_1.replace('jpeg', 'jpg')
+        path_1 = path_1.replace('thermal', 'visible')
         path_1 = path_1.replace('PreviewData', 'RGB')
-        image_0 = Image.open(os.path.join(self.root, path_0)).convert("RGB")
-        image_1 = Image.open(os.path.join(self.root, path_1)).convert("RGB")
+        image_0 = self._resolve_image(self.root, path_0)
+        image_1 = self._resolve_image(self.img_folder_rgb, path_1, extra_candidates=[path_0])
         return image_0, image_1
     
     def _load_target(self, id: int) -> List[Any]:

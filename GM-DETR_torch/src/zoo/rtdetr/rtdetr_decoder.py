@@ -1,14 +1,15 @@
 """by lyuwenyu
 """
 
-import math 
-import copy 
+import math
+import copy
+import warnings
 from collections import OrderedDict
 
-import torch 
-import torch.nn as nn 
-import torch.nn.functional as F 
-import torch.nn.init as init 
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import torch.nn.init as init
 
 from .denoising import get_contrastive_denoising_training_group
 from .utils import deformable_attention_core_func, get_activation, inverse_sigmoid
@@ -298,7 +299,8 @@ class RTDETRTransformer(nn.Module):
                  num_denoising=100,
                  label_noise_ratio=0.5,
                  box_noise_scale=1.0,
-                 learnt_init_query=False,
+                 learnt_init_query=True,
+                 learnable_query_ratio=0.3,
                  eval_spatial_size=None,
                  eval_idx=-1,
                  eps=1e-2, 
@@ -322,6 +324,24 @@ class RTDETRTransformer(nn.Module):
         self.num_decoder_layers = num_decoder_layers
         self.eval_spatial_size = eval_spatial_size
         self.aux_loss = aux_loss
+        self.learnable_query_ratio = learnable_query_ratio
+        self.learnt_init_query = learnt_init_query
+
+        if self.learnt_init_query:
+            ratio = min(max(self.learnable_query_ratio, 0.0), 0.99)
+            self.num_learnable_queries = max(1, int(round(self.num_queries * ratio)))
+        else:
+            self.num_learnable_queries = 0
+        self.num_learnable_queries = min(self.num_learnable_queries, self.num_queries)
+        self.num_dynamic_queries = self.num_queries - self.num_learnable_queries
+        if self.learnt_init_query and self.num_dynamic_queries <= 0:
+            warnings.warn(
+                "learnable_query_ratio too high; reducing dynamic queries to 1"
+            )
+            self.num_dynamic_queries = 1
+            self.num_learnable_queries = self.num_queries - 1
+        else:
+            self.num_dynamic_queries = max(self.num_dynamic_queries, 0)
 
         # backbone feature projection
         self._build_input_proj_layer(feat_channels)
@@ -339,9 +359,12 @@ class RTDETRTransformer(nn.Module):
             self.denoising_class_embed = nn.Embedding(num_classes+1, hidden_dim, padding_idx=num_classes)
 
         # decoder embedding
-        self.learnt_init_query = learnt_init_query
-        if learnt_init_query:
-            self.tgt_embed = nn.Embedding(num_queries, hidden_dim)
+        if self.learnt_init_query and self.num_learnable_queries > 0:
+            self.tgt_embed = nn.Embedding(self.num_learnable_queries, hidden_dim)
+            self.learnable_reference = nn.Embedding(self.num_learnable_queries, 4)
+        else:
+            self.tgt_embed = None
+            self.learnable_reference = None
         self.query_pos_head = MLP(4, 2 * hidden_dim, hidden_dim, num_layers=2)
 
         # encoder head
@@ -382,8 +405,9 @@ class RTDETRTransformer(nn.Module):
         
         # linear_init_(self.enc_output[0])
         init.xavier_uniform_(self.enc_output[0].weight)
-        if self.learnt_init_query:
+        if self.tgt_embed is not None:
             init.xavier_uniform_(self.tgt_embed.weight)
+            init.constant_(self.learnable_reference.weight, 0)
         init.xavier_uniform_(self.query_pos_head.layers[0].weight)
         init.xavier_uniform_(self.query_pos_head.layers[1].weight)
 
@@ -488,31 +512,64 @@ class RTDETRTransformer(nn.Module):
         enc_outputs_class = self.enc_score_head(output_memory)
         enc_outputs_coord_unact = self.enc_bbox_head(output_memory) + anchors
 
-        _, topk_ind = torch.topk(enc_outputs_class.max(-1).values, self.num_queries, dim=1)
-        
-        reference_points_unact = enc_outputs_coord_unact.gather(dim=1, \
-            index=topk_ind.unsqueeze(-1).repeat(1, 1, enc_outputs_coord_unact.shape[-1]))
-
-        enc_topk_bboxes = F.sigmoid(reference_points_unact)
-        if denoising_bbox_unact is not None:
-            reference_points_unact = torch.concat(
-                [denoising_bbox_unact, reference_points_unact], 1)
-        
-        enc_topk_logits = enc_outputs_class.gather(dim=1, \
-            index=topk_ind.unsqueeze(-1).repeat(1, 1, enc_outputs_class.shape[-1]))
-
-        # extract region features
-        if self.learnt_init_query:
-            target = self.tgt_embed.weight.unsqueeze(0).tile([bs, 1, 1])
+        if self.num_dynamic_queries > 0:
+            _, topk_ind = torch.topk(enc_outputs_class.max(-1).values, self.num_dynamic_queries, dim=1)
+            gather_shape = topk_ind.unsqueeze(-1).expand(-1, -1, enc_outputs_coord_unact.shape[-1])
+            dyn_reference_full = torch.gather(enc_outputs_coord_unact, 1, gather_shape)
+            dyn_reference = dyn_reference_full
+            dyn_target = torch.gather(output_memory, 1, topk_ind.unsqueeze(-1).expand(-1, -1, output_memory.shape[-1]))
+            enc_topk_bboxes_dyn = torch.sigmoid(dyn_reference_full)
+            enc_topk_logits_dyn = torch.gather(
+                enc_outputs_class, 1, topk_ind.unsqueeze(-1).expand(-1, -1, enc_outputs_class.shape[-1]))
+            if self.training:
+                dyn_reference = dyn_reference.detach()
+                dyn_target = dyn_target.detach()
         else:
-            target = output_memory.gather(dim=1, \
-                index=topk_ind.unsqueeze(-1).repeat(1, 1, output_memory.shape[-1]))
-            target = target.detach()
+            device = memory.device
+            dyn_reference = memory.new_zeros(bs, 0, 4)
+            dyn_target = memory.new_zeros(bs, 0, self.hidden_dim)
+            enc_topk_bboxes_dyn = memory.new_zeros(bs, 0, 4)
+            enc_topk_logits_dyn = enc_outputs_class.new_zeros(bs, 0, self.num_classes)
 
+        ref_chunks = []
+        tgt_chunks = []
+
+        if denoising_bbox_unact is not None:
+            ref_chunks.append(denoising_bbox_unact)
         if denoising_class is not None:
-            target = torch.concat([denoising_class, target], 1)
+            tgt_chunks.append(denoising_class)
 
-        return target, reference_points_unact.detach(), enc_topk_bboxes, enc_topk_logits
+        learnable_bbox = None
+        learnable_logits = None
+        if self.tgt_embed is not None:
+            learnable_target = self.tgt_embed.weight.unsqueeze(0).expand(bs, -1, -1)
+            learnable_ref = self.learnable_reference.weight.unsqueeze(0).expand(bs, -1, -1)
+            ref_chunks.append(learnable_ref)
+            tgt_chunks.append(learnable_target)
+            learnable_bbox = torch.sigmoid(learnable_ref)
+            learnable_logits = enc_outputs_class.new_zeros(bs, self.num_learnable_queries, self.num_classes)
+
+        if self.num_dynamic_queries > 0:
+            ref_chunks.append(dyn_reference)
+            tgt_chunks.append(dyn_target)
+
+        if len(ref_chunks) > 0:
+            reference_points_unact = torch.cat(ref_chunks, dim=1)
+        else:
+            reference_points_unact = memory.new_zeros(bs, 0, 4)
+        if len(tgt_chunks) > 0:
+            target = torch.cat(tgt_chunks, dim=1)
+        else:
+            target = memory.new_zeros(bs, 0, self.hidden_dim)
+
+        if learnable_bbox is not None:
+            enc_topk_bboxes = torch.cat([learnable_bbox, enc_topk_bboxes_dyn], dim=1)
+            enc_topk_logits = torch.cat([learnable_logits, enc_topk_logits_dyn], dim=1)
+        else:
+            enc_topk_bboxes = enc_topk_bboxes_dyn
+            enc_topk_logits = enc_topk_logits_dyn
+
+        return target, reference_points_unact, enc_topk_bboxes, enc_topk_logits
 
 
     def forward(self, feats, targets=None):
